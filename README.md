@@ -4,6 +4,10 @@
 
 **Author:** Ezra Moore
 
+## View Full Research Report
+
+[**Click Here to View the 2027 Player Projections**](https://ezramooree.github.io/MLB-Projections-Ty-Southeiense-AJ-Ewing/)
+
 ## Project Overview
 
 This independent baseball analytics project explores how
