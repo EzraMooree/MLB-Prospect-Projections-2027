@@ -21,7 +21,7 @@ projections for AJ Ewing and Ty Southisene.
 ## Project Preview
 
 Monte Carlo simulation of projected 2027 OPS distributions
-for AJ Ewing and Ty Southisene, illustrating the range of
+for AJ Ewing (MLB) and Ty Southisene (AA), illustrating the range of
 potential offensive outcomes and uncertainty surrounding
 each player's projected performance.
 
