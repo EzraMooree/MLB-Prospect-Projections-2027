@@ -1,0 +1,449 @@
+---
+title: "Next-Season Projections: AJ Ewing & Ty Southisene (2027)"
+subtitle: "ISA491 methods: linear regression with BIC, regression trees, random forest, boosting, cross-validation and the bootstrap"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    theme: flatly
+    code_folding: show
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 9, fig.height = 4.8, dpi = 110)
+invisible(Sys.setlocale("LC_CTYPE", "C.UTF-8"))
+fmt3 <- function(x) sub("^0", "", formatC(x, format = "f", digits = 3))
+```
+
+```{r packages}
+# install.packages(c("tree", "randomForest", "gbm", "MASS", "ggplot2"))   # once, in the Console
+library(randomForest)
+library(gbm)
+library(MASS)
+library(ggplot2)
+# Regression trees use the class's tree() package. If it is not installed,
+# rpart() (the same CART algorithm) is used instead so the file still knits.
+use_tree_pkg <- requireNamespace("tree", quietly = TRUE)
+if (use_tree_pkg) library(tree) else library(rpart)
+```
+
+# 1. The question and the plan
+
+**Question:** what will each player hit in 2027, given what he hit in his prior seasons?
+
+Two players with two or three seasons each is not enough data to *train* a model. So we follow the
+course workflow on a large set of past hitters, then apply the winning model to our two players:
+
+1. **Training data.** Every MLB hitter-season from 1995–2025 ([Lahman database](https://sabr.org/lahman-database/)).
+   Each row is one player in season *t*, with his stats in seasons *t* and *t − 1* as **predictors**
+   and his stats in season *t + 1* as the **target**. The target is numeric, so this is regression.
+2. **Split** 70% training / 30% validation with `set.seed()`.
+3. **Fit** the course's numeric-target models: `lm()` with BIC selection, a regression tree pruned by
+   cross-validation, a random forest, and boosting (`gbm`, gaussian, tree count chosen by CV).
+4. **Evaluate** on the validation set with **RMSE, MAE and MAPE**, and keep the model with the lowest RMSE
+   for each stat.
+5. **Predict** 2027 for Ewing and Southisene, and use the **bootstrap** to put a range around each projection.
+
+**Targets** (one model per stat): batting average, on-base percentage, slugging, home runs per PA and
+stolen bases per PA. OPS = OBP + SLG; HR and SB counts = rate × projected plate appearances.
+
+**Confirmed settings:** 2027 season; Ewing in **MLB over 550 PA**; Southisene in **Double-A over 450 PA**.
+
+# 2. Data preparation
+
+## Training set: past MLB hitters
+
+Stats are converted to **league-relative** values (player rate ÷ league rate that season, so 1.10 means
+10% above average). This is the same idea as scaling in class: it puts 1998 and 2024 on the same footing,
+and it lets a minor-league line be compared with an MLB line later.
+
+```{r training-data}
+bat <- read.csv("lahman_batting.csv")
+ppl <- read.csv("lahman_people.csv")
+
+# Combine stints (players traded mid-season) into one row per player-season
+bat[is.na(bat)] <- 0
+season <- aggregate(cbind(AB, H, X2B, X3B, HR, BB, SO, HBP, SH, SF, SB) ~ playerID + yearID,
+                    data = bat, FUN = sum)
+season$PA <- with(season, AB + BB + HBP + SH + SF)
+
+# League totals each year (all hitters) -> league rates
+lg <- aggregate(cbind(AB, H, X2B, X3B, HR, BB, SO, HBP, SH, SF, SB, PA) ~ yearID, data = season, FUN = sum)
+rates <- function(d) {
+  data.frame(AVG = d$H / d$AB,
+             OBP = (d$H + d$BB + d$HBP) / (d$AB + d$BB + d$HBP + d$SF),
+             SLG = (d$H + d$X2B + 2 * d$X3B + 3 * d$HR) / d$AB,
+             HRpa = d$HR / d$PA, SBpa = d$SB / d$PA,
+             BBpa = d$BB / d$PA, Kpa  = d$SO / d$PA)
+}
+lg_rates <- cbind(yearID = lg$yearID, rates(lg))
+stat_names <- c("AVG", "OBP", "SLG", "HRpa", "SBpa", "BBpa", "Kpa")  # *pa = per plate appearance
+
+# Player-season relative stats
+season <- cbind(season, rates(season))
+season <- merge(season, lg_rates, by = "yearID", suffixes = c("", "_lg"))
+for (s in stat_names) season[[paste0("r", s)]] <- season[[s]] / season[[paste0(s, "_lg")]]
+
+# Age in season = year - birth year (minus 1 if born after June 30)
+season <- merge(season, ppl[, c("playerID", "birthYear", "birthMonth")], by = "playerID")
+season$age <- with(season, yearID - birthYear - ifelse(birthMonth > 6, 1, 0))
+season <- season[!is.na(season$age), ]
+
+rel <- paste0("r", stat_names)
+keep <- c("playerID", "yearID", "age", "PA", rel)
+cur  <- season[season$PA >= 200, keep]                              # season t
+prev <- season[season$PA >= 100, keep[-3]]                          # season t-1
+nxt  <- season[season$PA >= 200, c("playerID", "yearID", rel[1:5])] # season t+1 (targets)
+names(prev)[-(1:2)] <- paste0(names(prev)[-(1:2)], "_prev")
+names(nxt)[-(1:2)]  <- paste0("next_", rel[1:5])
+prev$yearID <- prev$yearID + 1
+nxt$yearID  <- nxt$yearID - 1
+
+df <- merge(merge(cur, prev, by = c("playerID", "yearID")), nxt, by = c("playerID", "yearID"))
+df <- df[df$yearID >= 1996 & df$yearID <= 2024, ]
+dim(df)
+```
+
+Each row needs **≥200 PA in seasons *t* and *t + 1*** and **≥100 PA in *t − 1***. That leaves
+`r nrow(df)` player-seasons, `r sum(df$age <= 22)` of them from hitters aged 22 or younger in season *t*.
+
+```{r predictors}
+predictors <- c("age", "PA", rel, paste0(rel, "_prev"), "PA_prev")
+targets    <- paste0("next_", rel[1:5])
+summary(df[, c("age", "rAVG", "rOBP", "rSLG", "next_rOBP")])
+```
+
+## Our two players
+
+The scouting reports give one batting average each, so the full lines by level came from
+[FanGraphs](https://www.fangraphs.com/players/andrew-ewing/sa3022963/stats)
+([Southisene](https://www.fangraphs.com/players/ty-southisene/sa3066842/stats)), pulled 2026-12-05.
+
+To make a minor-league line comparable with the training data, each line is divided by the
+**league average for its level**, exactly as the MLB lines were.
+
+**[ASSUMPTION]** The minor-league level averages below are rounded approximations of recent seasons. The
+2026 and 2027 MLB environments are assumed to equal 2025, the latest year in Lahman.
+
+```{r player-data}
+players <- read.csv("player_stats.csv", stringsAsFactors = FALSE)
+# HBP is not in the FanGraphs table; back it out of OBP (sac flies assumed 0)
+players$HBP <- pmax(0, round((players$OBP * (players$AB + players$BB) - players$H - players$BB) /
+                             (1 - players$OBP)))
+players <- players[players$PA >= 10, ]                 # drop 4-PA rookie-complex cameo
+
+mlb25 <- lg_rates[lg_rates$yearID == 2025, stat_names]
+level_avg <- rbind(
+  A    = c(AVG = .240, OBP = .343, SLG = .350, HRpa = .016, SBpa = .045, BBpa = .115, Kpa = .235),
+  `A+` = c(AVG = .240, OBP = .335, SLG = .365, HRpa = .020, SBpa = .035, BBpa = .105, Kpa = .240),
+  AA   = c(AVG = .245, OBP = .335, SLG = .385, HRpa = .024, SBpa = .030, BBpa = .100, Kpa = .230),
+  AAA  = c(AVG = .260, OBP = .355, SLG = .425, HRpa = .029, SBpa = .025, BBpa = .110, Kpa = .215),
+  CPX  = c(AVG = .245, OBP = .350, SLG = .360, HRpa = .018, SBpa = .040, BBpa = .120, Kpa = .240),
+  MLB  = unlist(mlb25))
+knitr::kable(round(level_avg, 3), caption = "[ASSUMPTION] League averages used for each level")
+
+# Relative stats per row, then PA-weighted average within each season
+pr <- with(players, data.frame(AVG = H / AB, OBP = OBP, SLG = SLG, HRpa = HR / PA,
+                               SBpa = SB / PA, BBpa = BB / PA, Kpa = SO / PA))
+for (s in stat_names) players[[paste0("r", s)]] <- pr[[s]] / level_avg[players$level, s]
+player_season <- do.call(rbind, lapply(split(players, list(players$player, players$season), drop = TRUE),
+  function(d) data.frame(player = d$player[1], season = d$season[1], age = d$age[1], PA = sum(d$PA),
+                         t(sapply(rel, function(r) weighted.mean(d[[r]], d$PA))))))
+rownames(player_season) <- NULL
+player_season <- player_season[order(player_season$player, player_season$season), ]
+knitr::kable(player_season, digits = 2, row.names = FALSE,
+             caption = "Player seasons, league-relative (1.00 = league average for his level)")
+```
+
+```{r make-newdata}
+# Build the predictor row for a player whose last completed season is `last`
+make_row <- function(name, last) {
+  ps <- player_season[player_season$player == name, ]
+  t0 <- ps[ps$season == last, ]
+  t1 <- ps[ps$season == last - 1, ]
+  if (nrow(t1) == 0) t1 <- t0                  # no prior season: repeat season t
+  out <- data.frame(age = t0$age, PA = t0$PA, PA_prev = t1$PA)
+  for (r in rel) { out[[r]] <- t0[[r]]; out[[paste0(r, "_prev")]] <- t1[[r]] }
+  out
+}
+new_2027 <- rbind(make_row("AJ Ewing", 2026), make_row("Ty Southisene", 2026))
+rownames(new_2027) <- c("AJ Ewing", "Ty Southisene")
+```
+
+# 3. Training / validation split
+
+```{r split}
+set.seed(491)
+trn_idx <- sample(1:nrow(df), size = round(0.7 * nrow(df)), replace = FALSE)
+trn_df <- df[trn_idx, ]
+val_df <- df[-trn_idx, ]
+c(training = nrow(trn_df), validation = nrow(val_df))
+```
+
+# 4. Fit and compare models
+
+For each target stat:
+
+| Model | R |
+|---|---|
+| Baseline: next year = this year | none (benchmark) |
+| Linear regression, BIC stepwise | `step(lm(...), k = log(n))` |
+| Regression tree, size chosen by 5-fold CV | `tree()`, `cv.tree()`, `prune.tree()` |
+| Random forest, 500 trees, default `mtry` | `randomForest(ntree = 500)` |
+| Boosting, tree count chosen by 5-fold CV | `gbm(distribution = "gaussian")`, `gbm.perf(method = "cv")` |
+
+```{r fit-models, cache=TRUE}
+fit_all <- function(target) {
+  f <- as.formula(paste(target, "~", paste(predictors, collapse = " + ")))
+  same_stat <- sub("next_", "", target)
+
+  # Linear regression with BIC stepwise selection
+  lm_full <- lm(f, data = trn_df)
+  lm_bic  <- step(lm_full, k = log(nrow(trn_df)), trace = 0)
+
+  # Regression tree, pruned to the CV-chosen size
+  if (use_tree_pkg) {
+    tr <- tree(f, data = trn_df)
+    set.seed(491)
+    cv <- cv.tree(tr, K = 5)
+    tree_size <- max(2, cv$size[which.min(cv$dev)])
+    tr <- prune.tree(tr, best = tree_size)
+  } else {
+    set.seed(491)
+    tr <- rpart(f, data = trn_df, control = rpart.control(cp = 0.001, xval = 5))
+    tree_size <- tr$cptable[which.min(tr$cptable[, "xerror"]), "CP"]
+    tr <- prune(tr, cp = tree_size)
+  }
+
+  # Random forest (default mtry)
+  set.seed(491)
+  rf <- randomForest(f, data = trn_df, ntree = 500, importance = TRUE)
+
+  # Boosting, number of trees picked by 5-fold CV
+  set.seed(491)
+  bst <- gbm(f, data = trn_df, distribution = "gaussian", n.trees = 2000,
+             shrinkage = 0.01, interaction.depth = 3, bag.fraction = 0.5, cv.folds = 5)
+  n_best <- gbm.perf(bst, method = "cv", plot.it = FALSE)
+
+  preds <- list(
+    Baseline          = val_df[[same_stat]],
+    `Linear (BIC)`    = predict(lm_bic, newdata = val_df),
+    `Regression tree` = predict(tr, newdata = val_df),
+    `Random forest`   = predict(rf, newdata = val_df),
+    Boosting          = predict(bst, newdata = val_df, n.trees = n_best))
+  y <- val_df[[target]]
+  nz <- y != 0                                  # MAPE is undefined when the actual is 0
+  perf <- data.frame(target = target, model = names(preds),
+    RMSE = sapply(preds, function(p) sqrt(mean((y - p)^2))),
+    MAE  = sapply(preds, function(p) mean(abs(y - p))),
+    MAPE = sapply(preds, function(p) mean(abs(y[nz] - p[nz]) / abs(y[nz]))))
+  list(models = list(`Linear (BIC)` = lm_bic, `Regression tree` = tr,
+                     `Random forest` = rf, Boosting = bst),
+       n_best = n_best, tree_size = tree_size, perf = perf, preds = preds, formula = f)
+}
+fits <- lapply(targets, fit_all)
+names(fits) <- targets
+```
+
+MAPE skips validation rows whose actual value is 0 (players with no home runs or steals), because
+dividing by 0 is undefined. **RMSE is used to choose the model.**
+
+```{r perf-table}
+perf <- do.call(rbind, lapply(fits, `[[`, "perf"))
+perf$target <- sub("next_r", "", perf$target)
+rownames(perf) <- NULL
+best_model <- sapply(fits, function(x) {
+  p <- x$perf[x$perf$model != "Baseline", ]
+  p$model[which.min(p$RMSE)]
+})
+knitr::kable(perf, digits = 4,
+             caption = "Validation performance (league-relative scale; lower is better)")
+knitr::kable(data.frame(stat = sub("next_r", "", targets), chosen_model = best_model, row.names = NULL),
+             caption = "Model with the lowest validation RMSE, used for the projections")
+```
+
+```{r perf-plot, fig.height=4}
+ggplot(perf, aes(model, RMSE, fill = model == "Baseline")) +
+  geom_col() + facet_wrap(~ target, scales = "free_y", nrow = 1) +
+  scale_fill_manual(values = c("#2a6f97", "grey70"), guide = "none") +
+  labs(title = "Validation RMSE by model (grey = naive baseline)", x = NULL, y = "RMSE (relative scale)") +
+  theme_minimal(base_size = 11) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+## Overfitting check
+
+Training versus validation residuals for the chosen OBP model. Similar spreads mean the model is not
+obviously overfitting.
+
+```{r overfit, fig.height=4}
+pred_with <- function(m, newdata, target) {
+  if (inherits(m, "gbm")) predict(m, newdata, n.trees = fits[[target]]$n_best) else predict(m, newdata)
+}
+ob_name  <- best_model[["next_rOBP"]]
+pred_trn <- pred_with(fits$next_rOBP$models[[ob_name]], trn_df, "next_rOBP")
+pred_val <- fits$next_rOBP$preds[[ob_name]]
+boxplot(list(Training = trn_df$next_rOBP - pred_trn, Validation = val_df$next_rOBP - pred_val),
+        main = paste("Residuals, next-season OBP:", ob_name), ylab = "Actual − predicted")
+```
+
+## What drives the projections
+
+```{r importance, fig.height=5}
+varImpPlot(fits$next_rOBP$models[["Random forest"]], type = 1, n.var = 10,
+           main = "Random forest variable importance: next-season OBP")
+```
+
+Variable importance shows predictive contribution only, not direction or cause. The coefficients of the
+BIC linear model give direction, holding the other predictors constant:
+
+```{r lm-coef}
+round(coef(fits$next_rOBP$models[["Linear (BIC)"]]), 4)
+```
+
+# 5. 2027 projections
+
+The chosen model predicts each player's **league-relative** stat; multiplying by the target level's
+average turns it back into a normal stat line.
+
+**Bootstrap range.** As in Module 6, resample the training rows *with replacement* 100 times, refit
+the chosen model, and predict again. Each refit prediction also gets one randomly drawn validation
+residual added, so the range covers both model uncertainty and normal season-to-season noise. The range
+shown is the 10th–90th percentile (80%).
+
+```{r refit-function}
+target_level <- c(`AJ Ewing` = "MLB", `Ty Southisene` = "AA")
+proj_PA      <- c(`AJ Ewing` = 550,   `Ty Southisene` = 450)
+
+refit <- function(model_name, data, target) {
+  f <- fits[[target]]$formula
+  switch(model_name,
+    `Linear (BIC)` = lm(formula(fits[[target]]$models[["Linear (BIC)"]]), data = data),
+    `Regression tree` = if (use_tree_pkg) prune.tree(tree(f, data = data), best = fits[[target]]$tree_size)
+                        else rpart(f, data = data, control = rpart.control(cp = fits[[target]]$tree_size)),
+    `Random forest` = randomForest(f, data = data, ntree = 200),
+    Boosting = gbm(f, data = data, distribution = "gaussian",
+                   n.trees = fits[[target]]$n_best, shrinkage = 0.01,
+                   interaction.depth = 3, bag.fraction = 0.5))
+}
+```
+
+```{r bootstrap, cache=TRUE}
+B <- 100
+set.seed(491)
+boot <- lapply(targets, function(tg) {
+  mname <- best_model[[tg]]
+  resid <- val_df[[tg]] - fits[[tg]]$preds[[mname]]
+  point <- pred_with(fits[[tg]]$models[[mname]], new_2027, tg)
+  sims <- t(replicate(B, {
+    idx <- sample(1:nrow(trn_df), replace = TRUE)
+    m <- refit(mname, trn_df[idx, ], tg)
+    pred_with(m, new_2027, tg) + sample(resid, nrow(new_2027), replace = TRUE)
+  }))
+  list(point = point, sims = sims)
+})
+names(boot) <- targets
+```
+
+```{r projection-table}
+to_stat <- function(rel_value, stat, who) rel_value * level_avg[target_level[[who]], stat]
+proj <- do.call(rbind, lapply(c("AJ Ewing", "Ty Southisene"), function(who) {
+  i <- which(rownames(new_2027) == who)
+  get <- function(s, q = NULL) {
+    v <- if (is.null(q)) boot[[paste0("next_r", s)]]$point[i]
+         else quantile(boot[[paste0("next_r", s)]]$sims[, i], q)
+    to_stat(v, s, who)
+  }
+  ops_sims <- to_stat(boot$next_rOBP$sims[, i], "OBP", who) + to_stat(boot$next_rSLG$sims[, i], "SLG", who)
+  n <- proj_PA[[who]]
+  data.frame(Player = who, Age = new_2027$age[i] + 1, Level = target_level[[who]], PA = n,
+    AVG = fmt3(get("AVG")), OBP = fmt3(get("OBP")), SLG = fmt3(get("SLG")),
+    OPS = fmt3(get("OBP") + get("SLG")),
+    HR = round(get("HRpa") * n), SB = round(get("SBpa") * n),
+    `AVG 80%` = paste0(fmt3(get("AVG", .1)), "–", fmt3(get("AVG", .9))),
+    `OPS 80%` = paste0(fmt3(quantile(ops_sims, .1)), "–", fmt3(quantile(ops_sims, .9))),
+    `HR 80%`  = paste0(round(max(0, get("HRpa", .1)) * n), "–", round(get("HRpa", .9) * n)),
+    `SB 80%`  = paste0(round(max(0, get("SBpa", .1)) * n), "–", round(get("SBpa", .9) * n)),
+    check.names = FALSE)
+}))
+knitr::kable(proj, row.names = FALSE, caption = "2027 projection: chosen model's prediction with bootstrap 80% range")
+```
+
+```{r relative-table}
+rel_tab <- sapply(targets, function(tg) boot[[tg]]$point)
+colnames(rel_tab) <- sub("next_r", "", targets)
+rownames(rel_tab) <- rownames(new_2027)
+knitr::kable(round(rel_tab, 2),
+             caption = "Projected 2027 stats relative to the target level's average (1.00 = average)")
+```
+
+```{r ops-plot, fig.height=4}
+ops_df <- do.call(rbind, lapply(1:2, function(i) {
+  who <- rownames(new_2027)[i]
+  data.frame(player = paste0(who, " (", target_level[[who]], ")"),
+             OPS = to_stat(boot$next_rOBP$sims[, i], "OBP", who) + to_stat(boot$next_rSLG$sims[, i], "SLG", who))
+}))
+ggplot(ops_df, aes(OPS, fill = player)) +
+  geom_density(alpha = .55, colour = NA) +
+  scale_fill_manual(values = c("#2a6f97", "#e07a5f")) +
+  labs(title = "Bootstrap distribution of 2027 OPS", x = "OPS", y = NULL, fill = NULL) +
+  theme_minimal(base_size = 12) + theme(legend.position = "top")
+```
+
+# 6. Does it work? A 2026 backtest
+
+Same models, but the player inputs stop at **2025** (the season the scouting reports describe). Ewing is
+predicted at MLB (where he spent most of 2026) and Southisene at High-A. Southisene has no 2024 season,
+so his 2025 line fills both the *t* and *t − 1* slots. With two players this is a sanity check only.
+
+```{r backtest}
+new_2026 <- rbind(make_row("AJ Ewing", 2025), make_row("Ty Southisene", 2025))
+bt_level <- c("MLB", "A+")
+act <- function(who, lvl) with(players[players$player == who & players$season == 2026 & players$level == lvl, ],
+  c(AVG = sum(H) / sum(AB), OBP = weighted.mean(OBP, PA), SLG = weighted.mean(SLG, AB)))
+actual <- rbind(act("AJ Ewing", "MLB"), act("Ty Southisene", "A+"))
+bt <- do.call(rbind, lapply(1:2, function(i) {
+  do.call(rbind, lapply(c("AVG", "OBP", "SLG"), function(s) {
+    tg <- paste0("next_r", s)
+    p <- pred_with(fits[[tg]]$models[[best_model[[tg]]]], new_2026[i, ], tg) * level_avg[bt_level[i], s]
+    data.frame(Player = c("AJ Ewing", "Ty Southisene")[i], Level = bt_level[i], Stat = s,
+               Projected = p, Actual = actual[i, s])
+  }))
+}))
+bt$Error <- bt$Actual - bt$Projected
+knitr::kable(transform(bt, Projected = fmt3(Projected), Actual = fmt3(Actual),
+                       Error = sprintf("%+.3f", Error)), row.names = FALSE,
+             caption = "2026 backtest: projected from data through 2025")
+round(c(RMSE = sqrt(mean(bt$Error^2)), MAE = mean(abs(bt$Error)),
+        MAPE = mean(abs(bt$Error) / abs(bt$Actual))), 3)
+```
+
+**What the backtest shows.** The method over-projected Ewing's first MLB season and under-projected
+Southisene's High-A season. Both misses point the same way as the main assumption below: treating a
+minor-league line as if it carried straight up a level overrates a player jumping to the majors. Read
+Ewing's 2027 line as an **upside-leaning** estimate.
+
+# 7. Reading the numbers alongside the scouting reports
+
+* **Ewing.** The report flags over-aggressiveness and swing-and-miss. His 2026 MLB strikeout rate (25%)
+  was his worst, and the models lean most on that most recent season. His 2025 minor-league line enters
+  as the *t − 1* season and pulls the projection up.
+* **Southisene.** The report's "premium bat-to-ball" shows up as strikeout and walk rates far better than
+  his league's. The weak point is power (1 HR in about 760 pro PA), which keeps his projected SLG low.
+
+# 8. Assumptions and limitations
+
+* **[ASSUMPTION] Minor-league stats are compared through league-relative values.** This treats being 20%
+  better than High-A as equal to being 20% better than MLB. Moving up a level is harder than that, so
+  Southisene's Double-A projection and the pull from Ewing's 2025 minor-league season are probably
+  **optimistic**.
+* **[ASSUMPTION] League averages** for the minor-league levels are rounded estimates; 2026–2027 MLB is
+  assumed to look like 2025.
+* **Young players are rare in the training data**, so the models have limited information about hitters
+  this age.
+* **Playing time** (550 / 450 PA) is fixed, not predicted.
+* **Defense and baserunning value**, strengths in both scouting reports, are not modeled.
+* `tree()` is used when installed; otherwise the file falls back to `rpart()`, which fits the same kind of
+  regression tree.
