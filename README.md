@@ -18,6 +18,16 @@ evaluation and development.
 The analysis focuses on 2027 offensive performance
 projections for AJ Ewing and Ty Southisene.
 
+## Project Preview
+
+Monte Carlo simulation of projected 2027 OPS distributions
+for AJ Ewing and Ty Southisene, illustrating the range of
+potential offensive outcomes and uncertainty surrounding
+each player's projected performance.
+
+<img width="869" height="378" alt="Screenshot 2026-12-05 at 11 50 30 PM" src="https://github.com/user-attachments/assets/62d9552c-316a-4802-b2b1-a99e354524f5" />
+
+
 ## Methodology
 
 - Historical MLB data (1995–2025)
